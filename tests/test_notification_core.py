@@ -553,14 +553,29 @@ def test_same_appliance_uses_registry_identity_and_keeps_distinct_devices():
     assert not matches(left, other, same_area=True)
 
 
-def test_duplicate_dishwasher_sources_share_one_activity_and_clear_old_tags():
+def _appliance_coordinator_methods(registry, devices, now):
     path = Path(__file__).parents[1] / "custom_components/smartphone_dashboard/notification.py"
     tree = ast.parse(path.read_text())
     source = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_ApplianceSource")
     coordinator = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NotificationCoordinator")
     methods = [node for node in coordinator.body if getattr(node, "name", None) in {
-        "_active_appliance_entries", "_sync_appliance_live_activities",
+        "_active_appliance_entries", "_sync_appliance_live_activities", "_appliance_remaining_minutes",
     }]
+    namespace = {
+        **CORE, "Any": Any, "dataclass": dataclass, "time": time,
+        "LIVE_ACTIVITY_RENEW_AFTER": 7 * 3600,
+        "dt_util": SimpleNamespace(now=lambda: now),
+        "er": SimpleNamespace(async_get=lambda _hass: SimpleNamespace(async_get=registry.get)),
+        "dr": SimpleNamespace(
+            async_get=lambda _hass: SimpleNamespace(async_get=devices.get),
+            async_get_effective_area_id=lambda _hass, device: device.area_id,
+        ),
+    }
+    exec(compile(ast.Module(body=[source, *methods], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+def test_duplicate_dishwasher_sources_share_one_activity_and_clear_old_tags():
     now = datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
     common = {
         "name": "Geschirrspülmaschine", "name_by_user": None,
@@ -579,19 +594,9 @@ def test_duplicate_dishwasher_sources_share_one_activity_and_clear_old_tags():
         ("binary_sensor.dishwasher_running", "b", "on"),
         ("sensor.dishwasher_progress", "child", "55"),
     ):
-        registry[entity_id] = SimpleNamespace(device_id=device_id, name=None, original_name=None)
+        registry[entity_id] = SimpleNamespace(device_id=device_id, name=None, original_name=None, platform="template")
         states.append(SimpleNamespace(entity_id=entity_id, state=state, attributes={}))
-    namespace = {
-        **CORE, "Any": Any, "dataclass": dataclass, "time": time,
-        "LIVE_ACTIVITY_RENEW_AFTER": 7 * 3600,
-        "dt_util": SimpleNamespace(now=lambda: now),
-        "er": SimpleNamespace(async_get=lambda _hass: SimpleNamespace(async_get=registry.get)),
-        "dr": SimpleNamespace(
-            async_get=lambda _hass: SimpleNamespace(async_get=devices.get),
-            async_get_effective_area_id=lambda _hass, device: device.area_id,
-        ),
-    }
-    exec(compile(ast.Module(body=[source, *methods], type_ignores=[]), str(path), "exec"), namespace)
+    namespace = _appliance_coordinator_methods(registry, devices, now)
     sent = []
 
     async def notify(recipient, service, payload):
@@ -637,6 +642,88 @@ def test_duplicate_dishwasher_sources_share_one_activity_and_clear_old_tags():
 
     states[0].state = "Finished"
     assert active_entries(fake) == []
+
+
+def test_washdata_activity_uses_confirmed_cycle_even_when_the_plug_stays_on():
+    def device(device_id, name, platform, parent=None):
+        return SimpleNamespace(
+            id=device_id, name=name, name_by_user=None, manufacturer=platform, model=None,
+            serial_number=None, identifiers={(platform, device_id)}, connections=set(),
+            area_id="kitchen", parent_device_id=parent,
+        )
+
+    devices = {
+        "plug": device("plug", "Zwischensteckdose Geschirrspüler", "mqtt"),
+        "appliance": device("appliance", "Geschirrspüler Küche", "ha_washdata", parent="plug"),
+    }
+    registry = {}
+    states = []
+
+    def add(entity_id, value, platform, device_id, key=None, unique_id="", **attributes):
+        registry[entity_id] = SimpleNamespace(
+            platform=platform, device_id=device_id, name=None, original_name=None,
+            translation_key=key, unique_id=unique_id, config_entry_id="entry",
+        )
+        state = SimpleNamespace(entity_id=entity_id, state=value, attributes=attributes)
+        states.append(state)
+        return state
+
+    add("switch.spuelmaschine_betrieb", "on", "mqtt", "plug")
+    add("binary_sensor.spuelmaschine_steckdose_status", "on", "mqtt", "plug")
+    add("sensor.spuelmaschine_steckdose_power_state", "on", "mqtt", "plug")
+    cycle = add("sensor.renamed", "idle", "ha_washdata", "appliance", "washer_state", icon="mdi:dishwasher")
+    running = add("binary_sensor.renamed", "on", "ha_washdata", "appliance", unique_id="entry_running")
+    add("sensor.renamed_progress", "1", "ha_washdata", "appliance", "cycle_progress", unit_of_measurement="%")
+    add("sensor.renamed_timer", "54", "ha_washdata", "appliance", "time_remaining", unit_of_measurement="min")
+    add("sensor.renamed_program", "Eco", "ha_washdata", "appliance", "washer_program")
+    now = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)
+    namespace = _appliance_coordinator_methods(registry, devices, now)
+    sent = []
+
+    async def notify(recipient, service, payload):
+        sent.append(payload)
+
+    fake = SimpleNamespace(
+        hass=SimpleNamespace(states=SimpleNamespace(async_all=lambda: states)),
+        manager=SimpleNamespace(data={}),
+        _dashboard_entity_enabled=lambda *_args, **_kwargs: True,
+        _appliance_remaining_minutes=namespace["_appliance_remaining_minutes"],
+        _appliance_remaining_baselines={},
+        _async_notify=notify,
+        _retry_count={},
+        _retry_after={},
+    )
+    active_entries = namespace["_active_appliance_entries"]
+    for inactive in ("off", "idle", "starting", "delay_wait", "finished", "anti_wrinkle", "clean", "unavailable"):
+        cycle.state = inactive
+        assert active_entries(fake) == []
+
+    cycle.state = "running"
+    (entry,) = active_entries(fake)
+    assert entry["entity_id"] == "appliance"
+    assert entry["title"] == "Geschirrspüler Küche"
+    assert entry["message"] == "Eco · noch 54 Min."
+    assert entry["progress"] == 1
+
+    recipient = "notify.mobile_app_test"
+    plug_tag = appliance_live_activity_tag("plug")
+    tags = {recipient: {"plug": plug_tag}}
+    sync = namespace["_sync_appliance_live_activities"]
+    asyncio.run(sync(fake, [entry], [recipient], {}, tags, {}, [], set(), now.timestamp()))
+    assert sent[0] == {"message": "clear_notification", "data": {"tag": plug_tag}}
+    assert sent[1]["title"] == "Geschirrspüler Küche"
+    assert set(tags[recipient]) == {"appliance"}
+
+    cycle.state = "ending"
+    assert len(active_entries(fake)) == 1
+    cycle.state = "user_paused"
+    running.state = "off"
+    assert len(active_entries(fake)) == 1
+
+    states.remove(cycle)
+    assert active_entries(fake) == []
+    running.state = "on"
+    assert active_entries(fake)[0]["title"] == "Geschirrspüler Küche"
 
 
 def test_waste_collection_details_support_default_and_dated_attributes():

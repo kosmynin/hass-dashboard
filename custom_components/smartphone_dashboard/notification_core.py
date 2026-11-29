@@ -838,9 +838,32 @@ def appliance_phase(value: object) -> str:
         return "active"
     return ""
 
+def appliance_status_score(
+    entity_id: str, descriptor: str, value: str, attributes: dict[str, object]
+) -> int | None:
+    """Prefer explicit program status and reject relay and diagnostic flags."""
+    if re.search(r"door|t[üu]r|lock|remote|child|warning|alarm|progress|fortschritt|remaining|restzeit|finish.?time|end.?time", descriptor):
+        return None
+    if entity_id.startswith("binary_sensor."):
+        running_flag = attributes.get("device_class") == "running" or re.search(
+            r"(?:^|[\W_])(?:running|läuft|laeuft|(?:cycle|program)[ _-]active)(?:$|[\W_])",
+            descriptor,
+        )
+        return 50 if running_flag else None
+    if re.search(r"operation|operating|machine.?state|program.?state|cycle.?state", descriptor):
+        return 150
+    if value in ("on", "off"):
+        return None
+    if re.search(r"status|zustand|betrieb", descriptor):
+        return 100
+    if re.search(r"activity|phase|state", descriptor):
+        return 50
+    return 0
+
 def appliance_progress_percent(
     progress: object = None,
     *,
+    is_percent: bool = False,
     remaining_minutes: object = None,
     elapsed_minutes: object = None,
     duration_minutes: object = None,
@@ -856,7 +879,7 @@ def appliance_progress_percent(
 
     explicit = number(progress)
     if explicit is not None:
-        if 0 <= explicit <= 1:
+        if not is_percent and 0 <= explicit <= 1:
             explicit *= 100
         return max(0.0, min(100.0, explicit))
 
@@ -902,7 +925,7 @@ def appliance_activity_presentation(
         program_label = program_label.rsplit(".", 1)[-1]
     program_label = re.sub(r"(?<=[a-zäöü])(?=[A-ZÄÖÜ0-9])", " ", program_label).strip()
 
-    numeric_progress = appliance_progress_percent(progress)
+    numeric_progress = appliance_progress_percent(progress, is_percent=True)
     try:
         numeric_remaining = max(0, int(round(float(remaining_minutes))))
     except (TypeError, ValueError):

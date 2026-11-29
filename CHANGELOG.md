@@ -1,3 +1,7 @@
+# Version 23.2.3
+
+- Geräte-Live-Activities verwenden bei WashData den Zyklusstatus und den Namen des überwachten Geräts. Eine eingeschaltete Messsteckdose löst keine eigene Geräte-Live-Activity mehr aus.
+
 # Version 23.2.2
 
 - Unter **Benachrichtigungen & Synchronisierung** lässt sich die Kamera für das Klingel-Livebild wählen, etwa aus Frigate. Der Reolink-Besuchersensor löst weiterhin die Klingelmeldung aus. Ist die gewählte Kamera nicht verfügbar, sucht das Dashboard nach einem verfügbaren Reolink-Stream der Türklingel.

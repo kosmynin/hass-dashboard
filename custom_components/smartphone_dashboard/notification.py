@@ -31,6 +31,7 @@ from .notification_core import (
     appliance_live_activity_tag,
     appliance_phase,
     appliance_progress_percent,
+    appliance_status_score,
     area_entity_label,
     dashboard_popup_url,
     dashboard_entity_enabled,
@@ -115,6 +116,7 @@ class _ApplianceSource:
     kind: str
     area_id: str | None
     states: list[tuple[Any, str]]
+    washdata: dict[str, Any]
 
 
 class NotificationCoordinator:
@@ -831,13 +833,24 @@ class NotificationCoordinator:
         entity_registry = er.async_get(self.hass)
         device_registry = dr.async_get(self.hass)
         grouped: dict[str, list[tuple[Any, str]]] = {}
+        washdata_devices: dict[str, dict[str, Any]] = {}
         device_ids: dict[str, str] = {}
         child_ids: dict[str, list[str]] = {}
         for state in self.hass.states.async_all():
+            if not state.entity_id.startswith(("sensor.", "binary_sensor.", "select.", "input_select.")):
+                continue
             entity_entry = entity_registry.async_get(state.entity_id)
             if not entity_entry or not entity_entry.device_id:
                 continue
             if not self._dashboard_entity_enabled(state.entity_id, allow_hidden=True):
+                continue
+            device_id = entity_entry.device_id
+            if entity_entry.platform == "ha_washdata":
+                washdata_key = entity_entry.translation_key or entity_entry.unique_id.removeprefix(
+                    f"{entity_entry.config_entry_id}_"
+                )
+                washdata_devices.setdefault(device_id, {})[washdata_key] = state
+                grouped.setdefault(device_id, [])
                 continue
             descriptor = " ".join(filter(None, (
                 state.entity_id,
@@ -845,7 +858,6 @@ class NotificationCoordinator:
                 entity_entry.original_name,
                 str(state.attributes.get("friendly_name") or ""),
             ))).casefold()
-            device_id = entity_entry.device_id
             if device_id not in device_ids:
                 device = device_registry.async_get(device_id)
                 parent_id = getattr(device, "parent_device_id", None)
@@ -860,15 +872,21 @@ class NotificationCoordinator:
             if device is None:
                 continue
             device_name = str(device.name_by_user or device.name or "").strip()
-            device_descriptor = " ".join(filter(None, (
-                device_name, device.model, device.manufacturer,
-                *(descriptor for _, descriptor in candidates),
-            )))
-            kind = appliance_kind(device_descriptor)
+            washdata = washdata_devices.get(device_id, {})
+            if washdata:
+                cycle = washdata.get("washer_state")
+                icon = cycle.attributes.get("icon") if cycle else None
+                kind = appliance_kind(icon or device_name)
+            else:
+                device_descriptor = " ".join(filter(None, (
+                    device_name, device.model, device.manufacturer,
+                    *(descriptor for _, descriptor in candidates),
+                )))
+                kind = appliance_kind(device_descriptor)
             if not kind:
                 continue
             area_id = dr.async_get_effective_area_id(self.hass, device)
-            source = _ApplianceSource(device, kind, area_id, candidates)
+            source = _ApplianceSource(device, kind, area_id, candidates, washdata)
             matches = [
                 group for group in appliance_groups
                 if group[0].kind == kind and all(
@@ -885,36 +903,39 @@ class NotificationCoordinator:
         entries: list[dict[str, object]] = []
         active_device_ids: set[str] = set()
         for group in appliance_groups:
-            primary = group[0]
+            primary = next((source for source in group if source.washdata), group[0])
             device_id = primary.device.id
             device_name = str(primary.device.name_by_user or primary.device.name or "").strip()
-            candidates = [state for source in group for state in source.states]
-            status_candidates: list[tuple[int, Any, str, str]] = []
-            for state, descriptor in candidates:
-                if re.search(r"door|t[üu]r|lock|remote|child|warning|alarm|progress|fortschritt|remaining|restzeit|finish.?time|end.?time", descriptor):
+            washdata = primary.washdata
+            if washdata:
+                status_state = washdata.get("washer_state")
+                if status_state is not None:
+                    phase = {
+                        "running": "active", "ending": "active",
+                        "paused": "paused", "user_paused": "paused",
+                    }.get(status_state.state)
+                else:
+                    status_state = washdata.get("running")
+                    phase = "active" if status_state and status_state.state == "on" else None
+                candidates = [
+                    (state, key) for key, state in washdata.items()
+                    if key in ("cycle_progress", "time_remaining", "elapsed_time", "total_duration", "washer_program")
+                ]
+            else:
+                candidates = [item for source in group for item in source.states]
+                status_candidates: list[tuple[int, Any, str]] = []
+                for state, descriptor in candidates:
+                    score = appliance_status_score(state.entity_id, descriptor, state.state, state.attributes)
+                    if score is not None and (phase := appliance_phase(state.state)):
+                        status_candidates.append((score, state, phase))
+                if not status_candidates:
                     continue
-                phase = appliance_phase(state.state)
-                if not phase:
-                    continue
-                score = 0
-                if re.search(r"operation|operating|machine.?state|program.?state", descriptor):
-                    score += 150
-                elif re.search(r"status|zustand|betrieb", descriptor):
-                    score += 100
-                elif re.search(r"activity|phase|power|state", descriptor):
-                    score += 50
-                if phase in ("active", "paused", "error"):
-                    score += 25
-                status_candidates.append((score, state, descriptor, phase))
-            if not status_candidates:
-                continue
-            _score, status_state, _descriptor, phase = max(
-                status_candidates, key=lambda item: item[0]
-            )
+                _score, status_state, phase = max(status_candidates, key=lambda item: item[0])
             if phase not in ("active", "paused", "error"):
                 continue
 
             progress: float | None = None
+            progress_is_percent = False
             remaining: int | None = None
             elapsed: int | None = None
             duration: int | None = None
@@ -948,17 +969,16 @@ class NotificationCoordinator:
                     )
                     if duration is not None:
                         break
-            for key in ("current_program", "active_program", "program_name", "program"):
-                if status_state.attributes.get(key) not in (None, "", "unknown", "unavailable"):
+            for key in ("current_program", "active_program", "program_name", "program", "current_program_guess"):
+                if status_state.attributes.get(key) not in (None, "", "unknown", "unavailable", "off", "starting", "detecting..."):
                     program = status_state.attributes[key]
                     break
 
             for state, descriptor in candidates:
                 if progress is None and re.search(r"progress|fortschritt|percent|percentage", descriptor):
                     try:
-                        value = float(state.state.replace(",", "."))
-                        unit = str(state.attributes.get("unit_of_measurement") or "")
-                        progress = value * 100 if 0 <= value <= 1 and unit != "%" else value
+                        progress = float(state.state.replace(",", "."))
+                        progress_is_percent = state.attributes.get("unit_of_measurement") == "%"
                     except (TypeError, ValueError):
                         pass
                 if remaining is None and re.search(r"remaining.*time|time.*remaining|restzeit|program.*remaining|remaining.*program|finish.?time|end.?time", descriptor):
@@ -967,8 +987,8 @@ class NotificationCoordinator:
                     elapsed = self._appliance_remaining_minutes(state, descriptor, now)
                 if duration is None and re.search(r"program.*duration|duration|total.*time|gesamtzeit|programmlaufzeit", descriptor) and not re.search(r"remaining|restzeit|elapsed", descriptor):
                     duration = self._appliance_remaining_minutes(state, descriptor, now)
-                if not program and re.search(r"current.*program|active.*program|selected.*program|program.*name|gew[äa]hltes.*programm|aktuelles.*programm", descriptor) and not re.search(r"progress|state|status", descriptor):
-                    if state.state not in ("unknown", "unavailable", "none", ""):
+                if not program and re.search(r"washer_program|current.*program|active.*program|selected.*program|program.*name|gew[äa]hltes.*programm|aktuelles.*programm", descriptor) and not re.search(r"progress|state|status", descriptor):
+                    if state.state not in ("unknown", "unavailable", "none", "", "off", "starting", "detecting..."):
                         program = state.state
 
             if remaining is not None and remaining > 0:
@@ -978,6 +998,7 @@ class NotificationCoordinator:
                 )
             progress = appliance_progress_percent(
                 progress,
+                is_percent=progress_is_percent,
                 remaining_minutes=remaining,
                 elapsed_minutes=elapsed,
                 duration_minutes=duration,
@@ -991,14 +1012,14 @@ class NotificationCoordinator:
                 device_id,
                 device_name,
                 primary.kind,
-                status_state.state,
+                phase,
                 program=program,
                 progress=progress,
                 remaining_minutes=remaining,
                 url=url,
             )
             entry["device_aliases"] = sorted(
-                {source.device.id for source in group[1:]} |
+                {source.device.id for source in group if source is not primary} |
                 {child_id for source in group for child_id in child_ids.get(source.device.id, ())}
             )
             entries.append(entry)
