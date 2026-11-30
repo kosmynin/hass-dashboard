@@ -1,3 +1,8 @@
+# Version 23.2.4
+
+- CO₂-Meldungen zeigen pro Bereich den höchsten gültigen Messwert. Liefert ein anderer Sensor den höchsten Wert, aktualisiert sich dieselbe Live Activity.
+- Das Sicherheits-Pop-up bündelt sichtbare Frigate-Kameras in der Advanced Camera Card. Solange die Kartenressource fehlt, bleiben die Streams über die nativen Kamerakarten erreichbar.
+
 # Version 23.2.3
 
 - Geräte-Live-Activities verwenden bei WashData den Zyklusstatus und den Namen des überwachten Geräts. Eine eingeschaltete Messsteckdose löst keine eigene Geräte-Live-Activity mehr aus.

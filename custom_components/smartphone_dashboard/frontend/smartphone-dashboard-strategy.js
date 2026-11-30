@@ -10,7 +10,7 @@ import { SmartphoneDashboardEnergy } from "./energy-overview.js";
 import { SmartphoneDashboardAgenda } from "./agenda-cards.js";
 import { selectParcels } from "./parcel-selection.js";
 
-const STRATEGY_VERSION = "23.2.3";
+const STRATEGY_VERSION = "23.2.4";
 const CONFIG_VERSION = 26;
 
 const HOME_SECTION_LABELS = {
@@ -61,6 +61,7 @@ const cachedDisplayNotificationConfigs = new Map();
 let cachedEntityIndex;
 const DISPLAY_CONFIG_CACHE_PREFIX = `smartphone-dashboard:display-config:${STRATEGY_VERSION}`;
 const POPUP_NAVIGATION_EVENTS = ["hashchange", "location-changed", "popstate"];
+const ADVANCED_CAMERA_CARD = "advanced-camera-card";
 
 class SmartphoneDashboardDeferredCards extends HTMLElement {
   constructor() {
@@ -77,7 +78,7 @@ class SmartphoneDashboardDeferredCards extends HTMLElement {
     if (this._config === config) return;
     this._config = config;
     this._refreshOnOpen = config.card_source === "energy" ||
-      config.cards.some((card) => card.type === "custom:smartphone-dashboard-agenda");
+      config.cards.some((card) => ["custom:smartphone-dashboard-agenda", `custom:${ADVANCED_CAMERA_CARD}`].includes(card.type));
     this._clearCards();
     this._activateIfNeeded();
   }
@@ -131,7 +132,11 @@ class SmartphoneDashboardDeferredCards extends HTMLElement {
       : Promise.reject(new Error("Home-Assistant-Kartenhelfer sind nicht verfügbar"));
     const cardsReady = energy
       ? loadEnergyPopupCards(this._hass, (entityId) => isEntityVisible(this._hass, entityId), config)
-      : config.cards;
+      : config.cards.flatMap((card) =>
+          card.type === `custom:${ADVANCED_CAMERA_CARD}` && !customElements.get(ADVANCED_CAMERA_CARD)
+            ? card.cameras.map(({ camera_entity: entity }) => featureEntityCard(entity, this._hass))
+            : [card],
+        );
     void Promise.all([helpersReady, cardsReady]).then(([helpers, configs]) => {
       if (!this.isConnected || this._config !== config || !this._isRequested()) return;
       const container = document.createElement("div");
@@ -1846,7 +1851,7 @@ function securityFeatureCards(item, hass) {
     if (entityId.startsWith("lock.")) return 2;
     return 3;
   };
-  return [...item.entities]
+  const entities = [...item.entities]
     .filter((entityId) => hass?.states?.[entityId] && entityId !== singleHeaderAlarm)
     .sort((left, right) => {
       const difference = priority(left) - priority(right);
@@ -1854,8 +1859,23 @@ function securityFeatureCards(item, hass) {
       const leftName = hass.states[left]?.attributes?.friendly_name || left;
       const rightName = hass.states[right]?.attributes?.friendly_name || right;
       return leftName.localeCompare(rightName, "de");
-    })
-    .map((entityId) => featureEntityCard(entityId, hass));
+    });
+  const registry = entityRegistryMap(hass);
+  const frigateCameras = entities.filter((entityId) => {
+    if (!entityId.startsWith("camera.")) return false;
+    const attrs = hass.states[entityId].attributes;
+    return registry.get(entityId)?.platform === "frigate" ||
+      Boolean(attrs?.camera_name && attrs?.client_id);
+  });
+  const frigateIds = new Set(frigateCameras);
+  return entities.flatMap((entityId) => {
+    if (!frigateIds.has(entityId)) return [featureEntityCard(entityId, hass)];
+    if (entityId !== frigateCameras[0]) return [];
+    return [{
+      type: `custom:${ADVANCED_CAMERA_CARD}`,
+      cameras: frigateCameras.map((camera_entity) => ({ camera_entity, engine: "frigate" })),
+    }];
+  });
 }
 
 function requestedMediaPlayer(hass) {

@@ -653,6 +653,8 @@ delete globalThis.location;
 const securityHass = {
   states: {
     "camera.eingang": { state: "idle", attributes: { friendly_name: "Eingang" } },
+    "camera.hof": { state: "idle", attributes: { friendly_name: "Hof" } },
+    "camera.terrasse": { state: "idle", attributes: { friendly_name: "Terrasse", camera_name: "terrace", client_id: "frigate" } },
     "camera.bambu": { state: "idle", attributes: { friendly_name: "Bambu Lab Kamera" } },
     "camera.ausgeblendet": { state: "idle", attributes: { friendly_name: "Ausgeblendete Kamera" } },
     "camera.versteckt": { state: "idle", attributes: { friendly_name: "Versteckte Kamera" } },
@@ -663,10 +665,10 @@ const securityHass = {
   areas: {},
   devices: { bambu: { id: "bambu", manufacturer: "Bambu Lab", model: "X1 Carbon", name: "3D-Drucker" } },
   entities: {
-    "camera.eingang": { entity_id: "camera.eingang" },
+    "camera.eingang": { entity_id: "camera.eingang", platform: "frigate" },
     "camera.bambu": { entity_id: "camera.bambu", device_id: "bambu", platform: "bambu_lab" },
-    "camera.ausgeblendet": { entity_id: "camera.ausgeblendet" },
-    "camera.versteckt": { entity_id: "camera.versteckt", hidden_by: "user" },
+    "camera.ausgeblendet": { entity_id: "camera.ausgeblendet", platform: "frigate" },
+    "camera.versteckt": { entity_id: "camera.versteckt", platform: "frigate", hidden_by: "user" },
   },
   services: {},
 };
@@ -689,9 +691,14 @@ assert.equal(securityPopup.show_state, true);
 assert.deepEqual(securityPopup.tap_action, { action: "more-info" });
 const securityPopupCards = popupContentCards(securityPopup);
 assert.deepEqual(securityPopupCards.map((card) => card.type), [
-  "alarm-panel", "alarm-panel", "picture-entity", "custom:bubble-card",
+  "alarm-panel", "alarm-panel", "custom:advanced-camera-card", "picture-entity", "custom:bubble-card",
 ]);
 assert.equal(securityPopupCards[0].entity, "alarm_control_panel.master");
+assert.deepEqual(securityPopupCards[2].cameras, [
+  { camera_entity: "camera.eingang", engine: "frigate" },
+  { camera_entity: "camera.terrasse", engine: "frigate" },
+]);
+assert.equal(securityPopupCards[3].entity, "camera.hof");
 
 const singleAlarmHass = {
   ...securityHass,
@@ -705,7 +712,7 @@ assert.equal(singleAlarmPopup.entity, "alarm_control_panel.master");
 const singleAlarmPopupCards = popupContentCards(singleAlarmPopup);
 assert.equal(singleAlarmPopupCards.some((card) => card.type === "alarm-panel"), false);
 assert.deepEqual(singleAlarmPopupCards.map((card) => card.type), [
-  "picture-entity", "custom:bubble-card",
+  "custom:advanced-camera-card", "picture-entity", "custom:bubble-card",
 ]);
 
 const notificationCards = (await SmartphoneDashboardStrategy.generate({}, { states: {} })).views[0].sections[0].cards;
@@ -976,6 +983,27 @@ try {
   window.loadCardHelpers = async () => ({
     createCardElement(config) { return { config }; },
   });
+  const lazySecurity = new DeferredCards();
+  lazySecurity.isConnected = true;
+  lazySecurity.setConfig(securityPopup.cards[0]);
+  lazySecurity.hass = securityHass;
+  globalThis.location.hash = "#sicherheit";
+  lazySecurity._onLocationChange();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(lazySecurity._cards.filter(({ config }) => config.type === "picture-entity")
+    .map(({ config }) => config.entity), ["camera.eingang", "camera.terrasse", "camera.hof"]);
+  globalThis.location.hash = "";
+  lazySecurity._onLocationChange();
+  assert.equal(lazySecurity._cards.length, 0);
+  replacementRegistry.define("advanced-camera-card", class {});
+  globalThis.location.hash = "#sicherheit";
+  lazySecurity._onLocationChange();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(lazySecurity._cards.map(({ config }) => config), securityPopupCards);
+  globalThis.location.hash = "";
+  lazySecurity._onLocationChange();
+  assert.equal(lazySecurity._cards.length, 0);
+
   const lazyEnergy = new DeferredCards();
   lazyEnergy.isConnected = true;
   const requestsBeforeOpen = energyRequests;

@@ -394,6 +394,50 @@ def test_live_activity_is_compact_quiet_on_updates_and_red_for_nina():
     assert data["url"].endswith("#meldung-nina")
     assert mobile_live_clear_data(data["tag"]) == {"tag": "smartphone_dashboard_live_1"}
 
+def test_co2_alert_uses_one_stable_activity_per_area():
+    path = Path(__file__).parents[1] / "custom_components/smartphone_dashboard/notification.py"
+    tree = ast.parse(path.read_text())
+    coordinator = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NotificationCoordinator")
+    evaluate = next(node for node in coordinator.body if getattr(node, "name", None) == "evaluate")
+    now = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+    namespace = {
+        **CORE, "DEFAULTS": {"battery": 6, "contact": 15, "co2": 1000},
+        "dt_util": SimpleNamespace(now=lambda: now),
+    }
+    exec(compile(ast.Module(body=[evaluate], type_ignores=[]), str(path), "exec"), namespace)
+
+    def state(name, value, unit="ppm"):
+        return SimpleNamespace(entity_id=f"sensor.{name}", state=value, attributes={
+            "device_class": "carbon_dioxide", "unit_of_measurement": unit,
+        })
+
+    first = state("first", "1001")
+    second = state("second", "1002")
+    kitchen = state("kitchen", "1100")
+    states = [first, second, kitchen, state("invalid", "inf"), state("wrong_unit", "9500", "%")]
+    fake = SimpleNamespace(
+        hass=SimpleNamespace(states=SimpleNamespace(async_all=lambda: states)),
+        _number=lambda _entity_id, default, _minimum, _maximum: default,
+        _state=lambda _entity_id: "",
+        _enabled=lambda option: option == "co2",
+        _dashboard_entity_enabled=lambda _entity_id: True,
+        _entity_context=lambda entity_id: (None, None, "kitchen" if entity_id == kitchen.entity_id else "home"),
+        _entity_label=lambda entity_id, _attrs: "Küche · CO₂" if entity_id == kitchen.entity_id else "Wohnung · CO₂",
+        _configured_alerts=lambda _now: [],
+        _parcel_alerts=lambda _now: [],
+    )
+    alerts = namespace["evaluate"](fake)
+    assert [(alert["fingerprint"], alert["entity_id"], alert["detail"]) for alert in alerts] == [
+        ("co2:area:home", second.entity_id, "1002 ppm"),
+        ("co2:area:kitchen", kitchen.entity_id, "1100 ppm"),
+    ]
+    first.state = "1010"
+    updated = namespace["evaluate"](fake)
+    assert updated[0]["entity_id"] == first.entity_id
+    assert alert_content_digest(updated) != alert_content_digest(alerts)
+    assert alert_live_activity_tag(updated[0], 1) == alert_live_activity_tag(alerts[0], 1)
+
+
 def test_live_activity_uses_category_icons_colors_and_plain_text():
     co2 = live_activity_presentation({
         "fingerprint": "co2:sensor.air_quality",

@@ -13,7 +13,7 @@ import time
 from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_STATE_CHANGED
-from homeassistant.core import CoreState, Event, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, State, callback
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
@@ -536,12 +536,16 @@ class NotificationCoordinator:
         if not math.isfinite(value): value = default
         return min(maximum, max(minimum, value))
 
-    def _entity_label(self, entity_id: str, attributes: dict[str, Any]) -> str:
+    def _entity_context(self, entity_id: str):
         entity_entry = er.async_get(self.hass).async_get(entity_id)
         device = dr.async_get(self.hass).async_get(entity_entry.device_id) if entity_entry and entity_entry.device_id else None
         area_id = (entity_entry.area_id if entity_entry else None) or (
             dr.async_get_effective_area_id(self.hass, device) if device else None
         )
+        return entity_entry, device, area_id
+
+    def _entity_label(self, entity_id: str, attributes: dict[str, Any]) -> str:
+        entity_entry, device, area_id = self._entity_context(entity_id)
         area = ar.async_get(self.hass).async_get_area(area_id) if area_id else None
         entity_name = (
             (entity_entry.name or entity_entry.original_name) if entity_entry else None
@@ -562,9 +566,11 @@ class NotificationCoordinator:
 
     def evaluate(self) -> list[dict[str, object]]:
         alerts: list[dict[str, object]] = []
+        co2_by_location: dict[str, tuple[float, State]] = {}
         battery_limit = self._number("input_number.smartphone_batterie_grenzwert", DEFAULTS["battery"], 1, 100)
         battery_exclusions = {x.strip() for x in self._state("input_text.smartphone_batterie_ausnahmen").split(",") if x.strip()}
         contact_minutes = self._number("input_number.smartphone_kontakt_minuten", DEFAULTS["contact"], 1, 1440)
+        co2_enabled = self._enabled("co2")
         co2_limit = self._number("input_number.smartphone_co2_grenzwert", DEFAULTS["co2"], 400, 5000)
         now = dt_util.now()
         for state in self.hass.states.async_all():
@@ -590,17 +596,32 @@ class NotificationCoordinator:
                         "title": title, "detail": f"Seit {minutes:.0f} Minuten offen",
                         "message": f"🚪 {title} ist seit {minutes:.0f} Minuten offen",
                     })
-            if self._enabled("co2") and self._dashboard_entity_enabled(entity_id) and entity_id.startswith("sensor.") and (attrs.get("device_class") == "carbon_dioxide" or any(token in f"{entity_id} {attrs.get('friendly_name','')}".lower() for token in ("co2", "kohlendioxid"))):
+            if (
+                co2_enabled and entity_id.startswith("sensor.")
+                and (attrs.get("device_class") == "carbon_dioxide"
+                     or re.search(r"co2|co₂|kohlendioxid", f"{entity_id} {attrs.get('friendly_name', '')}", re.I))
+                and str(attrs.get("unit_of_measurement") or "ppm").casefold() == "ppm"
+                and self._dashboard_entity_enabled(entity_id)
+            ):
                 try:
                     value = float(state.state)
-                    if value >= co2_limit:
-                        title = self._entity_label(entity_id, attrs)
-                        alerts.append({
-                            "fingerprint": f"co2:{entity_id}", "entity_id": entity_id,
-                            "title": title, "detail": f"{value:g} ppm",
-                            "message": f"💨 {title}: {value:g} ppm",
-                        })
-                except ValueError: pass
+                except ValueError:
+                    continue
+                if not math.isfinite(value) or value < co2_limit:
+                    continue
+                entry, _, area_id = self._entity_context(entity_id)
+                device_id = entry.device_id if entry else None
+                location = f"area:{area_id}" if area_id else f"device:{device_id}" if device_id else entity_id
+                previous = co2_by_location.get(location)
+                if previous is None or value > previous[0] or (value == previous[0] and entity_id < previous[1].entity_id):
+                    co2_by_location[location] = (value, state)
+        for location, (value, state) in co2_by_location.items():
+            title = self._entity_label(state.entity_id, state.attributes)
+            alerts.append({
+                "fingerprint": f"co2:{location}", "entity_id": state.entity_id,
+                "title": title, "detail": f"{value:g} ppm",
+                "message": f"💨 {title}: {value:g} ppm",
+            })
         alerts.extend(self._configured_alerts(now))
         alerts.extend(self._parcel_alerts(now))
         return alerts
